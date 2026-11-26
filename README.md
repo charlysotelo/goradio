@@ -17,7 +17,7 @@ Each step ends in a program that runs on its own.
 |------|--------------|------|
 | 1 ✅ | BPSK / QPSK / 16-QAM over AWGN, BER vs theory | `cmd/bersim` |
 | 1½ ✅ | Live scope in the browser, BER plot | `cmd/scope`, `bersim -svg` |
-| 2 | Framing: scrambler, preamble, header, CRC-32 | `cmd/linksim` |
+| 2 ✅ | Framing: preamble, header, CRC, scrambler; packet detection and phase correction | `cmd/linksim` |
 | 3 | RRC pulse shaping, timing/frequency offset, fading, receiver sync | `cmd/linksim` |
 | 4 | TAP interfaces bridged through the channel, Prometheus metrics + Grafana (docker compose) | `cmd/tapmodem` |
 
@@ -31,12 +31,16 @@ theory/    math shared by closed-form BER formulas (Q function)
 dsp/       hand-written FFT, power spectrum, carrier upconversion
 probe/     Probe interface: named test points any stage can publish samples to
 viz/       web scope (constellation, spectrum, time trace) and SVG BER plots
+frame/     packet layout, CRC-32 / CRC-16, LFSR scrambler
+detect/    Detector interface; m-sequence preamble correlator (finds packets, estimates gain)
+phy/       TX/RX: payload bytes ↔ IQ bursts, wiring frame + modem + detect
 cmd/bersim BER-vs-Eb/N0 sweep
 cmd/scope  live step 1 link in the browser
+cmd/linksim packet error rate sweep, or live scope with -scope
 ```
 
-Coming later: more `dsp/` (filters, RRC, correlation, NCO), `frame/`, `sync/`,
-`phy/` (bytes ↔ samples) and `tap/`.
+Coming later: more `dsp/` (filters, RRC, NCO), `sync/` (frequency and
+timing recovery) and `tap/`.
 
 ## Step 1: try it
 
@@ -85,6 +89,47 @@ or USRP hands to software.
 
 ![BER curves](docs/ber.svg)
 
+## Step 2: packets
+
+```
+┌──────────┬────────────────────────┬──────────────────────────────┐
+│ preamble │ header (always BPSK)   │ payload (chosen modulation)  │
+│ 63 syms  │ len·scheme·seq·CRC-16  │ scrambled(data + CRC-32)     │
+└──────────┴────────────────────────┴──────────────────────────────┘
+```
+
+```sh
+go run ./cmd/linksim                              # PER sweep, qpsk, 200-byte packets
+go run ./cmd/linksim -mod qam16 -min 8 -max 16
+go run ./cmd/linksim -mod qam16 -min 12 -max 12 -noeq   # receiver skips phase correction
+go run ./cmd/linksim -scope localhost:8080 -ebn0 8      # watch it live
+```
+
+Each burst lands at a random spot in a noisy stream with a random phase. The
+receiver has to find it by correlating against the preamble, measure the
+channel's phase and gain from the correlation peak, undo them, decode the
+BPSK header, then the payload, and check both CRCs.
+
+Things to notice:
+
+- **Measured PER follows the "PER if BER" column**, which is
+  `1 − (1 − BER)^bits`. A 1,632-bit payload (200 bytes + CRC) needs a BER well under 1e-4 to
+  get through reliably, so the PER cliff sits several dB to the right of where
+  the BER curve starts looking "low".
+- **Packets are never missed, even at 0 dB.** A 63-symbol preamble adds up
+  63 samples coherently while the noise adds up incoherently. That's an
+  18 dB "processing gain", so detection works far below the SNR needed to
+  decode.
+- **At low SNR, many failures are header errors.** The header is checked
+  first, and even in BPSK its 48 bits don't survive 0 dB reliably. Once the
+  header fails, the payload is never attempted.
+- **`-noeq` breaks everything except tiny rotations.** In the scope, the
+  **rx** constellation is rotated by the channel (the blob in the middle is
+  the silence between packets), and **rx-eq** is the same symbols after the
+  receiver divides by its gain estimate.
+
+![linksim scope](docs/linksim.png)
+
 ## Extending it
 
 The code is built around small interfaces so new pieces plug in without
@@ -116,9 +161,16 @@ a knob, and `AddStat` to show a live number.
    Don't modify `in`.
 2. Compose it with the others: `channel.Chain(cfo, awgn)`.
 
-Later steps follow the same pattern: `frame` (framer/deframer), `sync`
-(frame detection, frequency and timing recovery) and `phy` (bytes ↔ samples)
-will each be an interface with interchangeable implementations.
+**A different preamble detector** (say a Schmidl–Cox detector, which also
+estimates frequency offset): implement `detect.Detector` and set
+`phy.RX.Detector`.
+
+**A different scrambler**: implement `frame.Scrambler` and set
+`phy.Config.NewScrambler`.
+
+**A new payload scheme on the air**: register it with `modem` as above and
+append its name to `phy.Config.Schemes`. That table maps the header's 8-bit
+scheme ID to a modem, so both ends must share it. Only ever append to it.
 
 ## Conventions
 
