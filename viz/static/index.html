@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>goradio scope</title>
+<style>
+  :root { --bg:#fafaf9; --fg:#1c1917; --muted:#78716c; --grid:#e7e5e4; --panel:#fff; --dot:#2563eb; --line:#dc2626; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0c0a09; --fg:#e7e5e4; --muted:#a8a29e; --grid:#292524; --panel:#1c1917; --dot:#60a5fa; --line:#f87171; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; }
+  h1 { font-size:18px; margin:0 0 12px; }
+  #controls { display:flex; flex-wrap:wrap; gap:16px; margin-bottom:16px; align-items:center; }
+  #controls label { display:flex; gap:8px; align-items:center; }
+  #stats { display:flex; gap:24px; margin-bottom:16px; font-family:ui-monospace, monospace; }
+  #stats b { color:var(--muted); font-weight:normal; margin-right:6px; }
+  #points { display:grid; grid-template-columns:repeat(auto-fill, minmax(320px, 1fr)); gap:16px; }
+  .panel { background:var(--panel); border:1px solid var(--grid); border-radius:8px; padding:12px; }
+  .panel h2 { font-size:14px; margin:0 0 8px; font-family:ui-monospace, monospace; }
+  canvas { width:100%; display:block; }
+  .cap { color:var(--muted); font-size:12px; margin:4px 0 10px; }
+</style>
+</head>
+<body>
+<h1>goradio scope</h1>
+<div id="controls"></div>
+<div id="stats"></div>
+<div id="points"></div>
+<script>
+// The page polls the Go server a few times per second and redraws.
+// Everything is plain canvas drawing; no libraries.
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const panels = {};
+
+const VIEWS = {
+  constellation: ['c', 300, 'Constellation (I horizontal, Q vertical)'],
+  spectrum: ['s', 140, 'Power spectrum, dB, −fs/2 … +fs/2'],
+  time: ['t', 140, 'Time trace: I (solid), Q (faint), first 256 samples'],
+};
+function panel(p) {
+  if (panels[p.name]) return panels[p.name];
+  const d = document.createElement('div');
+  d.className = 'panel';
+  d.innerHTML = `<h2>${p.name}</h2>` + p.views.map(v =>
+    `<canvas class="${VIEWS[v][0]}" height="${VIEWS[v][1]}"></canvas><div class="cap">${VIEWS[v][2]}</div>`).join('');
+  document.getElementById('points').appendChild(d);
+  return panels[p.name] = { c: d.querySelector('.c'), s: d.querySelector('.s'), t: d.querySelector('.t') };
+}
+
+function drawTime(cv, I, Q) {
+  const [g, w, h] = fit(cv), n = Math.min(256, I.length);
+  g.clearRect(0, 0, w, h);
+  let peak = 1e-9;
+  for (let k = 0; k < n; k++) peak = Math.max(peak, Math.abs(I[k]), Math.abs(Q[k]));
+  const y = v => h / 2 - v / peak * (h / 2 - 4);
+  g.strokeStyle = css('--grid'); g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
+  for (const [arr, alpha] of [[Q, 0.35], [I, 1]]) {
+    g.strokeStyle = css('--dot'); g.globalAlpha = alpha; g.beginPath();
+    for (let k = 0; k < n; k++) { const x = k / (n - 1) * w; k ? g.lineTo(x, y(arr[k])) : g.moveTo(x, y(arr[k])); }
+    g.stroke();
+  }
+  g.globalAlpha = 1;
+}
+
+function fit(cv) { // match the canvas bitmap to its on-screen size
+  const r = window.devicePixelRatio || 1, w = cv.clientWidth;
+  if (cv.width !== w * r) { cv.width = w * r; cv.height = (+cv.getAttribute('height')) * r; }
+  const g = cv.getContext('2d'); g.setTransform(r, 0, 0, r, 0, 0);
+  return [g, w, +cv.getAttribute('height')];
+}
+
+function drawConstellation(cv, I, Q) {
+  const [g, w, h] = fit(cv), R = 1.6, sx = w / (2 * R), sy = h / (2 * R);
+  g.clearRect(0, 0, w, h);
+  g.strokeStyle = css('--grid'); g.beginPath();
+  g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.moveTo(w / 2, 0); g.lineTo(w / 2, h); g.stroke();
+  g.fillStyle = css('--dot'); g.globalAlpha = 0.35;
+  for (let k = 0; k < I.length; k++) g.fillRect(w / 2 + I[k] * sx - 1, h / 2 - Q[k] * sy - 1, 2, 2);
+  g.globalAlpha = 1;
+}
+
+function drawSpectrum(cv, S) {
+  const [g, w, h] = fit(cv);
+  g.clearRect(0, 0, w, h);
+  if (!S || !S.length) return;
+  const top = Math.ceil(Math.max(...S) / 10) * 10 + 5, bot = top - 50; // 50 dB window
+  g.strokeStyle = css('--grid'); g.fillStyle = css('--muted'); g.font = '11px system-ui';
+  for (let db = top - 5; db >= bot; db -= 10) {
+    const y = (top - db) / (top - bot) * h; g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke();
+    g.fillText(db + ' dB', 4, y - 2);
+  }
+  g.strokeStyle = css('--line'); g.beginPath();
+  S.forEach((v, k) => { const x = k / (S.length - 1) * w, y = (top - Math.max(v, bot)) / (top - bot) * h; k ? g.lineTo(x, y) : g.moveTo(x, y); });
+  g.stroke();
+}
+
+async function loadControls() {
+  const cs = await (await fetch('api/controls')).json(), box = document.getElementById('controls');
+  box.innerHTML = '';
+  for (const c of cs) {
+    const l = document.createElement('label'); l.textContent = c.name;
+    let el;
+    if (c.options) {
+      el = document.createElement('select');
+      for (const o of c.options) el.add(new Option(o, o, false, o === c.value));
+    } else {
+      el = Object.assign(document.createElement('input'), { type: 'range', min: c.min, max: c.max, step: c.step, value: c.value });
+      const out = document.createElement('span'); out.textContent = c.value;
+      el.oninput = () => out.textContent = el.value;
+      l.append(el, out);
+    }
+    el.onchange = () => fetch('api/controls', { method: 'POST', body: JSON.stringify({ name: c.name, value: el.value }) });
+    if (c.options) l.append(el);
+    box.appendChild(l);
+  }
+}
+
+async function tick() {
+  try {
+    const stats = await (await fetch('api/stats')).json();
+    document.getElementById('stats').innerHTML = stats.map(s => `<span><b>${s.name}</b>${s.value}</span>`).join('');
+    const pts = await (await fetch('api/points')).json();
+    for (const p of pts) {
+      const s = await (await fetch('api/snapshot?point=' + encodeURIComponent(p.name))).json();
+      const P = panel(p);
+      if (P.c) drawConstellation(P.c, s.i, s.q);
+      if (P.s) drawSpectrum(P.s, s.spectrum);
+      if (P.t) drawTime(P.t, s.i, s.q);
+    }
+  } catch (e) { /* server restarting; try again next tick */ }
+  setTimeout(tick, 250);
+}
+loadControls(); tick();
+</script>
+</body>
+</html>

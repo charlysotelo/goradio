@@ -16,9 +16,10 @@ Each step ends in a program that runs on its own.
 | Step | What it adds | Tool |
 |------|--------------|------|
 | 1 ✅ | BPSK / QPSK / 16-QAM over AWGN, BER vs theory | `cmd/bersim` |
+| 1½ ✅ | Live scope in the browser, BER plot | `cmd/scope`, `bersim -svg` |
 | 2 | Framing: scrambler, preamble, header, CRC-32 | `cmd/linksim` |
 | 3 | RRC pulse shaping, timing/frequency offset, fading, receiver sync | `cmd/linksim` |
-| 4 | TAP interfaces bridged through the channel | `cmd/tapmodem` |
+| 4 | TAP interfaces bridged through the channel, Prometheus metrics + Grafana (docker compose) | `cmd/tapmodem` |
 
 ## Layout
 
@@ -27,10 +28,14 @@ bits/      bit helpers (one bit per byte), random bits, error counting
 modem/     Modulator interface + registry; bpsk.go, qpsk.go, qam16.go
 channel/   Channel interface, Chain, Ideal, AWGN
 theory/    math shared by closed-form BER formulas (Q function)
+dsp/       hand-written FFT, power spectrum, carrier upconversion
+probe/     Probe interface: named test points any stage can publish samples to
+viz/       web scope (constellation, spectrum, time trace) and SVG BER plots
 cmd/bersim BER-vs-Eb/N0 sweep
+cmd/scope  live step 1 link in the browser
 ```
 
-Coming later: `dsp/` (filters, RRC, correlation, NCO), `frame/`, `sync/`,
+Coming later: more `dsp/` (filters, RRC, correlation, NCO), `frame/`, `sync/`,
 `phy/` (bytes ↔ samples) and `tap/`.
 
 ## Step 1: try it
@@ -51,6 +56,35 @@ Things to notice in the output:
 - **Each extra dB matters more as SNR rises.** BPSK goes from about 1e-3 at
   7 dB to about 4e-6 at 10 dB, because the Gaussian tail falls off so fast.
 
+## Seeing it
+
+```sh
+go run ./cmd/scope          # open http://localhost:8080
+go run ./cmd/bersim -svg ber.svg
+```
+
+![scope](docs/scope.png)
+
+The scope runs the link continuously. Change the modulation and Eb/N0 on the
+page and watch the live BER.
+
+- **tx** shows the perfect constellation: every symbol lands exactly on one
+  of 2, 4 or 16 points.
+- **rx** shows the same constellation after noise. The clouds grow as Eb/N0
+  drops, and bit errors are the dots that wander across a decision boundary
+  (the axes, and for 16-QAM also the lines halfway between levels).
+- **tx-passband** shows the first symbols mixed onto a carrier
+  (`I·cos − Q·sin`), the way an antenna would see them. Watch for phase flips
+  and, with 16-QAM, amplitude steps at each symbol boundary.
+- **The spectrum is flat for now** because at one sample per symbol the
+  symbols are white. Step 3's pulse shaping gives it a proper shape and
+  bandwidth, and that's also when eye diagrams become meaningful.
+
+All samples are complex baseband IQ, the same thing an SDR such as a HackRF
+or USRP hands to software.
+
+![BER curves](docs/ber.svg)
+
 ## Extending it
 
 The code is built around small interfaces so new pieces plug in without
@@ -69,6 +103,11 @@ That's all. `go run ./cmd/bersim -mod 8psk` works, and `go test ./modem`
 checks round trip, unit energy, Gray coding and BER against theory for every
 registered scheme. A scheme living outside this repository can register itself
 the same way and be enabled with a blank import.
+
+**A new test point to watch**: call `p.Observe("after-sync", samples)` from
+any stage that holds a `probe.Probe`. It appears on the scope automatically.
+Use `viz.Server.SetViews` to choose which plots it gets, `AddControl` to expose
+a knob, and `AddStat` to show a live number.
 
 **A new channel impairment** (say carrier frequency offset):
 
