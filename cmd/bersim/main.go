@@ -10,7 +10,8 @@
 //
 //	go run ./cmd/bersim                       # all schemes, 0..12 dB
 //	go run ./cmd/bersim -mod qam16 -max 16    # one scheme, wider range
-//	go run ./cmd/bersim -csv > ber.csv        # for plotting
+//	go run ./cmd/bersim -csv > ber.csv        # for your own plotting
+//	go run ./cmd/bersim -svg ber.svg          # ready-made log-scale plot
 package main
 
 import (
@@ -25,6 +26,7 @@ import (
 	"github.com/charlysotelo/goradio/bits"
 	"github.com/charlysotelo/goradio/channel"
 	"github.com/charlysotelo/goradio/modem"
+	"github.com/charlysotelo/goradio/viz"
 )
 
 func main() {
@@ -36,6 +38,7 @@ func main() {
 	minErrs := flag.Int("errors", 200, "stop a point early once this many bit errors are seen")
 	seed := flag.Int64("seed", time.Now().UnixNano(), "random seed")
 	csv := flag.Bool("csv", false, "print CSV instead of a table")
+	svgPath := flag.String("svg", "", "also write a BER plot to this SVG file")
 	flag.Parse()
 
 	mods := modem.All()
@@ -49,6 +52,7 @@ func main() {
 	}
 
 	rng := rand.New(rand.NewSource(*seed))
+	var plot []viz.Series // filled as we go when -svg is set
 	if *csv {
 		fmt.Println("modulation,ebn0_db,bits,errors,ber,theory")
 	}
@@ -57,6 +61,8 @@ func main() {
 			fmt.Printf("\n%s (%d bit/symbol)\n", m.Name(), m.BitsPerSymbol())
 			fmt.Printf("%8s %12s %10s %12s %12s\n", "Eb/N0", "bits", "errors", "BER", "theory")
 		}
+		meas := viz.Series{Name: m.Name()}
+		theo := viz.Series{Name: m.Name() + " theory", Dashed: true}
 		for db := *minDB; db <= *maxDB+1e-9; db += *step {
 			n, errs := runPoint(m, db, *maxBits, *minErrs, rng)
 			ber := float64(errs) / float64(n)
@@ -69,8 +75,36 @@ func main() {
 			} else {
 				fmt.Printf("%6.1f dB %12d %10d %12.3e %12.3e\n", db, n, errs, ber, th)
 			}
+			meas.X, meas.Y = append(meas.X, db), append(meas.Y, ber)
+			theo.X, theo.Y = append(theo.X, db), append(theo.Y, th)
+		}
+		plot = append(plot, meas)
+		if !math.IsNaN(theo.Y[0]) {
+			plot = append(plot, theo)
 		}
 	}
+	if *svgPath != "" {
+		writePlot(*svgPath, plot)
+	}
+}
+
+// writePlot saves the curves, giving a scheme's measurement and theory the
+// same colour.
+func writePlot(path string, series []viz.Series) {
+	slot := map[string]int{}
+	colour := func(s viz.Series) int {
+		base := strings.TrimSuffix(s.Name, " theory")
+		if _, ok := slot[base]; !ok {
+			slot[base] = len(slot)
+		}
+		return slot[base]
+	}
+	svg := viz.BERPlotSVG("Bit error rate over AWGN", series, colour)
+	if err := os.WriteFile(path, []byte(svg), 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Fprintln(os.Stderr, "wrote", path)
 }
 
 // runPoint pushes random bits through modulate → AWGN → demodulate in blocks
