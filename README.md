@@ -197,8 +197,8 @@ Results with 200-byte packets, 1000 per point. The QPSK row is from
 
 That's roughly 0.3 dB of "implementation loss", the price of estimating
 everything from a 63-symbol preamble. Real modems typically lose 0.5 to 2 dB.
-With fading, PER falls only 10× per 10 dB of extra SNR (0.45 at 10 dB, 0.006
-at 30 dB), instead of off a cliff. That slope is the signature of a Rayleigh
+With fading, PER falls only 10× per 10 dB of extra SNR (0.45 at 10 dB, 0.008
+at 30 dB, with `-packets 1000 -seed 1`), instead of off a cliff. That slope is the signature of a Rayleigh
 channel.
 
 ## Extending it
