@@ -7,6 +7,9 @@
 //     point, a frequency offset as rotation, a gain error as scaling.
 //   - a power spectrum: how the signal's power is spread over frequency.
 //   - a time trace: I and Q (or a real passband signal) against sample index.
+//   - an eye diagram: the I waveform cut into two-symbol slices and overlaid.
+//     Where the "eye" is open, the receiver can tell symbols apart; noise
+//     and timing jitter close it. Needs SetSPS.
 //
 // SetViews picks which of these a point shows; a real-valued passband signal,
 // for instance, only makes sense as a time trace.
@@ -54,6 +57,7 @@ type Server struct {
 	controls []Control
 	stats    []stat
 	views    map[string][]string
+	sps      map[string]int
 }
 
 // The views a point can show. A point with no SetViews call shows all three.
@@ -61,7 +65,16 @@ const (
 	ViewConstellation = "constellation"
 	ViewSpectrum      = "spectrum"
 	ViewTime          = "time"
+	ViewEye           = "eye"
 )
+
+// SetSPS tells the page how many samples per symbol point carries, which the
+// eye diagram needs to slice the waveform.
+func (s *Server) SetSPS(point string, sps int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sps[point] = sps
+}
 
 // stat is a read-only live value, such as the measured BER.
 type stat struct {
@@ -99,7 +112,7 @@ func (s *Server) SetViews(point string, views ...string) {
 
 // NewServer builds a server that reads snapshots from hub.
 func NewServer(hub *probe.Hub) *Server {
-	s := &Server{Hub: hub, mux: http.NewServeMux(), views: map[string][]string{}}
+	s := &Server{Hub: hub, mux: http.NewServeMux(), views: map[string][]string{}, sps: map[string]int{}}
 	page, _ := fs.Sub(static, "static")
 	s.mux.Handle("/", http.FileServer(http.FS(page)))
 	s.mux.HandleFunc("/api/points", s.handlePoints)
@@ -123,6 +136,7 @@ func (s *Server) handlePoints(w http.ResponseWriter, r *http.Request) {
 	type pt struct {
 		Name  string   `json:"name"`
 		Views []string `json:"views"`
+		SPS   int      `json:"sps,omitempty"`
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -132,7 +146,7 @@ func (s *Server) handlePoints(w http.ResponseWriter, r *http.Request) {
 		if v == nil {
 			v = []string{ViewConstellation, ViewSpectrum, ViewTime}
 		}
-		out = append(out, pt{p, v})
+		out = append(out, pt{p, v, s.sps[p]})
 	}
 	writeJSON(w, out)
 }

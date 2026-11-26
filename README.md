@@ -18,7 +18,8 @@ Each step ends in a program that runs on its own.
 | 1 ✅ | BPSK / QPSK / 16-QAM over AWGN, BER vs theory | `cmd/bersim` |
 | 1½ ✅ | Live scope in the browser, BER plot | `cmd/scope`, `bersim -svg` |
 | 2 ✅ | Framing: preamble, header, CRC, scrambler; packet detection and phase correction | `cmd/linksim` |
-| 3 | RRC pulse shaping, timing/frequency offset, fading, receiver sync | `cmd/linksim` |
+| 3 ✅ | RRC pulse shaping, timing/frequency offset, fading, receiver sync | `cmd/linksim` |
+| 3b | Multipath channel, then OFDM (IFFT/FFT, cyclic prefix, per-subcarrier EQ) | `cmd/linksim` |
 | 4 | TAP interfaces bridged through the channel, Prometheus metrics + Grafana (docker compose) | `cmd/tapmodem` |
 
 ## Layout
@@ -26,21 +27,23 @@ Each step ends in a program that runs on its own.
 ```
 bits/      bit helpers (one bit per byte), random bits, error counting
 modem/     Modulator interface + registry; bpsk.go, qpsk.go, qam16.go
-channel/   Channel interface, Chain, Ideal, AWGN
+channel/   Channel interface, Chain; Ideal, AWGN, Gain, FreqOffset, Delay, RayleighBlock
 theory/    math shared by closed-form BER formulas (Q function)
-dsp/       hand-written FFT, power spectrum, carrier upconversion
+dsp/       hand-written FFT, power spectrum, FIR filters, RRC pulse, fractional delay,
+           NCO/rotation, carrier upconversion
 probe/     Probe interface: named test points any stage can publish samples to
-viz/       web scope (constellation, spectrum, time trace) and SVG BER plots
+viz/       web scope (constellation, spectrum, time trace, eye diagram), SVG BER plots
 frame/     packet layout, CRC-32 / CRC-16, LFSR scrambler
-detect/    Detector interface; m-sequence preamble correlator (finds packets, estimates gain)
+detect/    Detector interface; segmented m-sequence correlator (finds packets; estimates
+           timing, gain and frequency offset)
+track/     PhaseTracker interface; decision-directed PLL
 phy/       TX/RX: payload bytes ↔ IQ bursts, wiring frame + modem + detect
 cmd/bersim BER-vs-Eb/N0 sweep
 cmd/scope  live step 1 link in the browser
 cmd/linksim packet error rate sweep, or live scope with -scope
 ```
 
-Coming later: more `dsp/` (filters, RRC, NCO), `sync/` (frequency and
-timing recovery) and `tap/`.
+Coming later: `ofdm/` and `tap/`.
 
 ## Step 1: try it
 
@@ -130,6 +133,74 @@ Things to notice:
 
 ![linksim scope](docs/linksim.png)
 
+## Step 3: a realistic receiver
+
+The transmitter now sends a real waveform. Each symbol becomes a smooth
+root-raised-cosine pulse at 8 samples per symbol, instead of one impulse per
+symbol. On the way, the channel adds four things, each random per packet:
+
+- **Timing offset:** a fractional-sample delay, so the receiver's samples
+  don't line up with the symbol centres.
+- **Frequency offset:** up to ±1% of the symbol rate, so the constellation
+  spins.
+- **Phase rotation:** a random starting phase.
+- **Fading** (optional, `-fading`): a Rayleigh random gain.
+
+The receiver undoes them in order:
+
+1. **Matched filter.** The same RRC filter again. Together, the two halves
+   form a raised cosine, which has zero interference between symbols at the
+   right sampling instant.
+2. **Detection, timing and frequency.** The preamble correlator runs on
+   samples spaced one symbol apart. Its peak picks the sampling instant, and
+   a parabola fit refines it to a fraction of a sample. It also splits the
+   preamble into 3 segments: their magnitudes add up even while the
+   constellation spins, and the angle from one segment to the next measures
+   the spin rate. That gives the frequency offset, measurable up to about
+   ±2.4% of the symbol rate.
+3. **Correction.** Each symbol is read by interpolating at its exact
+   position, de-rotated by the estimated frequency offset, and divided by the
+   gain measured on the preamble.
+4. **Phase tracking.** A decision-directed PLL (`track.DDPLL`) mops up the
+   small leftover frequency error, which would otherwise spin long packets
+   off the constellation.
+
+```sh
+go run ./cmd/linksim -scope localhost:8080 -mod qam16 -ebn0 14
+go run ./cmd/linksim -mod qam16 -min 14 -max 14 -nopll    # no phase tracking
+go run ./cmd/linksim -mod qam16 -min 14 -max 14 -cfo 0.03 # offset beyond what the preamble can measure
+go run ./cmd/linksim -sps 1 -min 8 -max 8 -cfo 0          # no oversampling: fractional delay is fatal
+go run ./cmd/linksim -fading -min 10 -max 30 -step 5      # Rayleigh fading
+```
+
+![step 3 scope](docs/step3.png)
+
+What to look for in the scope:
+
+- **tx spectrum.** The RRC pulse confines the signal to (1+β)/2 of the
+  symbol rate, about 17% of the sample-rate span shown. Compare it with the
+  flat spectrum of step 1's impulses.
+- **tx eye vs mf-eq eye.** The transmitted waveform alone has a blurry eye,
+  because an RRC is only half a Nyquist pulse. After the receiver's matched
+  filter, the 16-QAM eye opens into four clean levels at the centre. That
+  centre is the sampling instant the correlator found.
+- **rx** is a spinning, noisy blob. **rx-eq** is the same packet after
+  timing, frequency, gain and phase correction.
+
+Results with 200-byte packets, 1000 per point. The QPSK row is from
+`go run ./cmd/linksim -seed 1 -packets 1000`:
+
+| | 8 dB | 10 dB |
+|---|---|---|
+| QPSK measured PER | 0.32 | 0.010 |
+| ideal receiver (`PER if BER`) | 0.27 | 0.006 |
+
+That's roughly 0.3 dB of "implementation loss", the price of estimating
+everything from a 63-symbol preamble. Real modems typically lose 0.5 to 2 dB.
+With fading, PER falls only 10× per 10 dB of extra SNR (0.45 at 10 dB, 0.006
+at 30 dB), instead of off a cliff. That slope is the signature of a Rayleigh
+channel.
+
 ## Extending it
 
 The code is built around small interfaces so new pieces plug in without
@@ -161,9 +232,14 @@ a knob, and `AddStat` to show a live number.
    Don't modify `in`.
 2. Compose it with the others: `channel.Chain(cfo, awgn)`.
 
-**A different preamble detector** (say a Schmidl–Cox detector, which also
-estimates frequency offset): implement `detect.Detector` and set
-`phy.RX.Detector`.
+**A different preamble detector** (say Schmidl–Cox): implement
+`detect.Detector` and set `phy.RX.Detector`.
+
+**A different phase tracker** (say a Costas loop, or pilot symbols):
+implement `track.PhaseTracker` and set `phy.RX.NewTracker`.
+
+**A timing loop** (Gardner, Mueller–Muller) to follow clock drift: replace
+the fixed `sps` stepping in `phy.RX.decodeAt`.
 
 **A different scrambler**: implement `frame.Scrambler` and set
 `phy.Config.NewScrambler`.

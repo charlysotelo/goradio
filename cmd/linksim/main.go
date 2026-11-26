@@ -1,14 +1,17 @@
 // Command linksim sends whole packets through the simulated channel and
 // reports how many arrive intact: the packet error rate (PER).
 //
-// This is step 2 of goradio. Unlike bersim, the receiver is not told where
-// packets start or how the channel rotated them. Each burst is dropped into
-// a stream at a random position, between stretches of pure noise, with a
-// random phase. The receiver must find it with the preamble correlator,
-// estimate and undo the phase, read the header and check the CRCs.
+// Unlike bersim, the receiver is not told where packets start or what the
+// channel did. Each burst is dropped into a stream at a random position,
+// between stretches of pure noise, with a random phase, a random frequency
+// offset and a random fractional timing offset (step 3), and optionally
+// Rayleigh fading. The receiver must find it with the preamble correlator,
+// estimate and undo all of that, track the residual phase, read the header
+// and check the CRCs.
 //
 //	go run ./cmd/linksim                            # sweep Eb/N0 for qpsk
 //	go run ./cmd/linksim -mod qam16 -min 6 -max 16
+//	go run ./cmd/linksim -fading -max 30 -step 3    # Rayleigh fading
 //	go run ./cmd/linksim -scope localhost:8080 -ebn0 8   # watch it live
 package main
 
@@ -33,6 +36,7 @@ import (
 	"github.com/charlysotelo/goradio/modem"
 	"github.com/charlysotelo/goradio/phy"
 	"github.com/charlysotelo/goradio/probe"
+	"github.com/charlysotelo/goradio/track"
 	"github.com/charlysotelo/goradio/viz"
 )
 
@@ -47,6 +51,11 @@ type opts struct {
 	scope    string
 	ebN0     float64
 	fixPhase bool
+	sps      int
+	beta     float64
+	cfo      float64
+	fading   bool
+	noPLL    bool
 }
 
 func main() {
@@ -61,6 +70,11 @@ func main() {
 	flag.StringVar(&o.scope, "scope", "", "serve a live scope at this address instead of sweeping")
 	flag.Float64Var(&o.ebN0, "ebn0", 8, "Eb/N0 in dB for -scope mode")
 	flag.BoolVar(&o.fixPhase, "nophase", false, "channel applies no phase rotation")
+	flag.IntVar(&o.sps, "sps", 8, "samples per symbol (1 = no pulse shaping, as in step 2)")
+	flag.Float64Var(&o.beta, "beta", 0.35, "RRC roll-off")
+	flag.Float64Var(&o.cfo, "cfo", 0.01, "max |frequency offset| as a fraction of the symbol rate (random per packet)")
+	flag.BoolVar(&o.fading, "fading", false, "Rayleigh block fading (new random gain per packet)")
+	flag.BoolVar(&o.noPLL, "nopll", false, "receiver skips phase tracking")
 	noEq := flag.Bool("noeq", false, "receiver skips gain/phase correction (see phaseblind.go)")
 	flag.Parse()
 	if *noEq {
@@ -92,14 +106,20 @@ func (r result) per() float64 { return 1 - float64(r.ok)/float64(r.sent) }
 // runPoint sends packets one at a time and classifies each outcome.
 func runPoint(o opts, m modem.Modulator, ebN0dB float64, rng *rand.Rand, p probe.Probe) result {
 	cfg := phy.DefaultConfig()
+	cfg.SPS, cfg.RollOff = o.sps, o.beta
 	tx := &phy.TX{Config: cfg, Probe: p}
-	var det detect.Detector = detect.NewCorrelator(cfg.Preamble)
+	c := detect.NewCorrelator(cfg.Preamble)
+	c.SPS = max(o.sps, 1)
+	var det detect.Detector = c
 	if !equalise {
 		// Pretend the channel did nothing; the receiver still finds the
 		// packet but reads rotated symbols.
 		det = phaseBlind{det}
 	}
 	rx := &phy.RX{Config: cfg, Detector: det, Probe: p}
+	if o.noPLL {
+		rx.NewTracker = func() track.PhaseTracker { return track.None{} }
+	}
 	var r result
 	for i := 0; i < o.packets; i++ {
 		data := make([]byte, o.length)
@@ -111,18 +131,29 @@ func runPoint(o opts, m modem.Modulator, ebN0dB float64, rng *rand.Rand, p probe
 
 		// Silence of random length before and after: the receiver does not
 		// know where the burst is.
-		stream := make([]complex128, 50+rng.Intn(400))
+		sps := max(o.sps, 1)
+		stream := make([]complex128, (50+rng.Intn(400))*sps)
 		stream = append(stream, burst...)
-		stream = append(stream, make([]complex128, 50+rng.Intn(400))...)
+		stream = append(stream, make([]complex128, (50+rng.Intn(400))*sps)...)
 
 		phase := rng.Float64() * 2 * math.Pi
 		if o.fixPhase {
 			phase = 0
 		}
-		ch := channel.Chain(
+		cfo := (2*rng.Float64() - 1) * o.cfo / float64(sps) // cycles per sample
+		stages := []channel.Channel{
+			channel.Delay{Samples: rng.Float64() * float64(sps)}, // off-grid timing
+			channel.FreqOffset{CyclesPerSample: cfo},
 			channel.Gain{G: cmplx.Rect(1, phase)},
-			channel.NewAWGN(ebN0dB, m.BitsPerSymbol(), rng),
-		)
+		}
+		if o.fading {
+			stages = append(stages, channel.RayleighBlock{Rng: rng})
+		}
+		// AWGN last: noise is added in the receiver. Its per-sample power is
+		// set so that, after the unit-energy matched filter, the symbol SNR
+		// is exactly the requested Eb/N0 times bits per symbol.
+		stages = append(stages, channel.NewAWGN(ebN0dB, m.BitsPerSymbol(), rng))
+		ch := channel.Chain(stages...)
 		rxd := ch.Apply(stream)
 		pkts := rx.Receive(rxd)
 
@@ -146,14 +177,16 @@ func runPoint(o opts, m modem.Modulator, ebN0dB float64, rng *rand.Rand, p probe
 func sweep(o opts, m modem.Modulator) {
 	rng := rand.New(rand.NewSource(o.seed))
 	payloadBits := frame.PayloadBitLen(o.length)
-	fmt.Printf("%s payload, %d bytes (+4 CRC), %d packets per point\n", m.Name(), o.length, o.packets)
+	fmt.Printf("%s payload, %d bytes (+4 CRC), %d packets per point, %d samples/symbol, CFO up to ±%g of symbol rate, fading=%v\n",
+		m.Name(), o.length, o.packets, o.sps, o.cfo, o.fading)
 	fmt.Printf("%8s %8s %8s %8s %8s %8s %10s %12s\n", "Eb/N0", "ok", "missed", "hdr-err", "crc-err", "other", "PER", "PER if BER")
 	for db := o.minDB; db <= o.maxDB+1e-9; db += o.step {
 		r := runPoint(o, m, db, rng, nil)
 		// Reference: if bit errors were independent at the theoretical BER,
-		// a packet survives only if every payload bit does.
+		// a packet survives only if every payload bit does. (Not meaningful
+		// with fading, where the SNR differs from packet to packet.)
 		ref := math.NaN()
-		if t, ok := m.(modem.Theory); ok {
+		if t, ok := m.(modem.Theory); ok && !o.fading {
 			ref = 1 - math.Pow(1-t.TheoreticalBER(channel.DBToLinear(db)), float64(payloadBits))
 		}
 		fmt.Printf("%6.1f dB %8d %8d %8d %8d %8d %10.3e %12.3e\n", db, r.ok, r.missed, r.hdrErr, r.crcErr, r.other, r.per(), ref)
@@ -168,9 +201,12 @@ func runScope(o opts, m modem.Modulator) {
 
 	hub := probe.NewHub(4096)
 	srv := viz.NewServer(hub)
-	srv.SetViews("tx", viz.ViewConstellation, viz.ViewTime)
-	srv.SetViews("rx", viz.ViewConstellation, viz.ViewTime)
+	srv.SetViews("tx", viz.ViewSpectrum, viz.ViewTime, viz.ViewEye)
+	srv.SetViews("rx", viz.ViewConstellation, viz.ViewSpectrum)
+	srv.SetViews("mf-eq", viz.ViewEye, viz.ViewTime)
 	srv.SetViews("rx-eq", viz.ViewConstellation)
+	srv.SetSPS("tx", o.sps)
+	srv.SetSPS("mf-eq", o.sps)
 	srv.AddControl(viz.Control{
 		Name: "modulation", Options: modem.Names(),
 		Get: func() string { mu.Lock(); defer mu.Unlock(); return mod.Name() },
