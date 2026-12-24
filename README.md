@@ -5,9 +5,9 @@ wireless communication actually works. All DSP is hand-written with only the
 standard library, and the code is commented to explain the *why*, not just the
 *what*.
 
-It ends in two Linux TAP interfaces that can `ping` each other, with every
+The end goal: two Linux TAP interfaces that can `ping` each other, with every
 Ethernet frame modulated, sent through a noisy simulated channel, and
-demodulated on the other side. See [step 4](#step-4-real-traffic).
+demodulated on the other side.
 
 ## Roadmap
 
