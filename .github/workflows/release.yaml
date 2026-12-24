@@ -1,0 +1,35 @@
+name: Semantic Release
+
+on:
+  workflow_run:
+    workflows: ["tests"] # Only run after tests completed
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: write       # create tags and releases
+  issues: write         # comment on released issues
+  pull-requests: write  # comment on released pull requests
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # The event check keeps pull requests from forks whose branch is called main out.
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Fetches full history for accurate versioning
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Semantic Release
+        run: npx --yes semantic-release@24
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
