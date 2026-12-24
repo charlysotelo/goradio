@@ -1,5 +1,10 @@
 # goradio
 
+[![Build Status](https://github.com/charlysotelo/goradio/actions/workflows/tests.yaml/badge.svg?branch=main)](https://github.com/charlysotelo/goradio/actions/workflows/tests.yaml?query=branch%3Amain)
+[![go.dev reference](https://pkg.go.dev/badge/github.com/charlysotelo/goradio)](https://pkg.go.dev/github.com/charlysotelo/goradio)
+[![Go Report Card](https://goreportcard.com/badge/github.com/charlysotelo/goradio)](https://goreportcard.com/report/github.com/charlysotelo/goradio)
+[![codecov](https://codecov.io/github/charlysotelo/goradio/graph/badge.svg)](https://codecov.io/github/charlysotelo/goradio)
+
 A software-simulated radio link written from scratch in Go, built to learn how
 wireless communication actually works. All DSP is hand-written with only the
 standard library, and the code is commented to explain the *why*, not just the
@@ -126,3 +131,7 @@ will each be an interface with interchangeable implementations.
 - Symbols are `complex128` baseband samples (real = I, imaginary = Q).
 - Every constellation is normalised to average symbol energy Es = 1, so the
   channel can set noise power from the SNR alone.
+
+## License
+
+[MIT](LICENSE)

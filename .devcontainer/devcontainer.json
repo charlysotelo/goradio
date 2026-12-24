@@ -1,0 +1,13 @@
+{
+  "name": "Go Development",
+  "image": "mcr.microsoft.com/devcontainers/go:latest",
+  "forwardPorts": [8080],
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "github.copilot"
+      ]
+    }
+  }
+}
