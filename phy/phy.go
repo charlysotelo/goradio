@@ -193,6 +193,9 @@ func (r *RX) Receive(samples []complex128) []Packet {
 	return out
 }
 
+// eyeSymbols is how many symbols of each packet the "mf-eq" probe shows.
+const eyeSymbols = 256
+
 // decodeAt decodes one packet whose preamble starts at d.Index and returns
 // it along with the sample index just past its end.
 //
@@ -252,8 +255,10 @@ func (r *RX) decodeAt(s []complex128, d detect.Detection) (Packet, int) {
 	if r.Probe != nil {
 		r.Probe.Observe("rx-eq", syms)
 		// The corrected waveform, starting on a symbol instant so the eye
-		// diagram lines up.
-		wave := make([]complex128, nsym*sps)
+		// diagram lines up. Only the start of the packet: this waveform has
+		// not been through the phase tracker, so in a long packet the small
+		// leftover frequency error would turn it and smear the eye shut.
+		wave := make([]complex128, min(nsym, eyeSymbols)*sps)
 		for i := range wave {
 			at := pos + float64(i)
 			wave[i] = d.Correct(detect.Interp(s, at), at)
