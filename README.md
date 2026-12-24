@@ -10,6 +10,10 @@ wireless communication actually works. All DSP is hand-written with only the
 standard library, and the code is commented to explain the *why*, not just the
 *what*.
 
+![Live scope: the received constellation blurs and sharpens as the noise changes, for BPSK, QPSK and 16-QAM](docs/demo.webp)
+
+_`go run ./cmd/scope`: sweeping the noise level through BPSK, QPSK and 16-QAM._
+
 The end goal: two Linux TAP interfaces that can `ping` each other, with every
 Ethernet frame modulated, sent through a noisy simulated channel, and
 demodulated on the other side.
