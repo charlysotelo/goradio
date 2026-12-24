@@ -61,3 +61,32 @@ func TestNoFalseAlarmsOnNoise(t *testing.T) {
 		t.Fatalf("%d false alarms on pure noise", len(d))
 	}
 }
+
+// With 8 samples per symbol and a frequency offset, the correlator must
+// still find the preamble and measure the offset.
+func TestFrequencyOffsetEstimate(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	p := MSequence63()
+	const sps, start = 8, 300
+	cfo := 2 * math.Pi * 0.0015 // radians per sample, ~1.2% of symbol rate
+	stream := make([]complex128, 2000)
+	for k, v := range p {
+		stream[start+k*sps] = v // impulses; enough for the correlator
+	}
+	stream = channel.Chain(channel.FreqOffset{CyclesPerSample: 0.0015}, channel.Gain{G: cmplx.Rect(1, 0.4)}).Apply(stream)
+	stream = channel.NewAWGNFromEsN0(20, rng).Apply(stream)
+
+	c := NewCorrelator(p)
+	c.SPS = sps
+	d := c.Detect(stream)
+	if len(d) != 1 || d[0].Index != start {
+		t.Fatalf("detections %+v, want one at %d", d, start)
+	}
+	if math.Abs(d[0].CFO-cfo)/cfo > 0.05 {
+		t.Fatalf("CFO estimate %.5f rad/sample, want %.5f", d[0].CFO, cfo)
+	}
+	// After correction, a preamble sample should come back to ±1.
+	if z := d[0].Correct(stream[start+40*sps], float64(start+40*sps)); cmplx.Abs(z-p[40]) > 0.3 {
+		t.Fatalf("corrected sample %v, want %v", z, p[40])
+	}
+}

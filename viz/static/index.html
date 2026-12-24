@@ -38,6 +38,7 @@ const VIEWS = {
   constellation: ['c', 300, 'Constellation (I horizontal, Q vertical)'],
   spectrum: ['s', 140, 'Power spectrum, dB, −fs/2 … +fs/2'],
   time: ['t', 140, 'Time trace: I (solid), Q (faint), first 256 samples'],
+  eye: ['e', 200, 'Eye diagram: I over two symbol periods, centred on the sampling instant'],
 };
 function panel(p) {
   if (panels[p.name]) return panels[p.name];
@@ -46,7 +47,37 @@ function panel(p) {
   d.innerHTML = `<h2>${p.name}</h2>` + p.views.map(v =>
     `<canvas class="${VIEWS[v][0]}" height="${VIEWS[v][1]}"></canvas><div class="cap">${VIEWS[v][2]}</div>`).join('');
   document.getElementById('points').appendChild(d);
-  return panels[p.name] = { c: d.querySelector('.c'), s: d.querySelector('.s'), t: d.querySelector('.t') };
+  return panels[p.name] = { c: d.querySelector('.c'), s: d.querySelector('.s'), t: d.querySelector('.t'), e: d.querySelector('.e') };
+}
+
+// Eye diagram. First find the sample phase where |I| is largest on average:
+// that is where the eye is most open, i.e. the symbol sampling instant. Then
+// overlay every two-symbol slice centred on it.
+function drawEye(cv, I, sps) {
+  const [g, w, h] = fit(cv);
+  g.clearRect(0, 0, w, h);
+  if (!sps || I.length < 4 * sps) return;
+  let best = 0, bestScore = -1;
+  for (let ph = 0; ph < sps; ph++) {
+    let sc = 0;
+    for (let k = ph; k < I.length; k += sps) sc += Math.abs(I[k]);
+    if (sc > bestScore) { bestScore = sc; best = ph; }
+  }
+  let peak = 1e-9;
+  for (const v of I) peak = Math.max(peak, Math.abs(v));
+  const y = v => h / 2 - v / peak * (h / 2 - 4);
+  g.strokeStyle = css('--grid'); g.beginPath();
+  g.moveTo(w / 2, 0); g.lineTo(w / 2, h); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
+  g.strokeStyle = css('--dot'); g.globalAlpha = 0.15;
+  for (let c = best + sps; c + sps < I.length; c += sps) {
+    g.beginPath();
+    for (let j = -sps; j <= sps; j++) {
+      const x = (j + sps) / (2 * sps) * w;
+      j === -sps ? g.moveTo(x, y(I[c + j])) : g.lineTo(x, y(I[c + j]));
+    }
+    g.stroke();
+  }
+  g.globalAlpha = 1;
 }
 
 function drawTime(cv, I, Q) {
@@ -128,6 +159,7 @@ async function tick() {
       if (P.c) drawConstellation(P.c, s.i, s.q);
       if (P.s) drawSpectrum(P.s, s.spectrum);
       if (P.t) drawTime(P.t, s.i, s.q);
+      if (P.e) drawEye(P.e, s.i, p.sps);
     }
   } catch (e) { /* server restarting; try again next tick */ }
   setTimeout(tick, 250);

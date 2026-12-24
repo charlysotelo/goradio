@@ -3,22 +3,27 @@
 // payloads. It wires together the pieces from the other packages:
 //
 //	TX: payload → frame (CRC, scramble) → modem → [preamble | header | payload]
-//	RX: samples → detect (find preamble, estimate gain) → equalise
-//	    → BPSK header → modem → frame (descramble, CRC) → payload
+//	    → upsample → RRC pulse shaping → samples
+//	RX: samples → RRC matched filter → detect (find preamble: timing, gain,
+//	    frequency offset) → correct → phase tracking → BPSK header
+//	    → modem → frame (descramble, CRC) → payload
 //
 // Each piece is an interface (frame.Scrambler, detect.Detector,
-// modem.Modulator, probe.Probe), so any of them can be swapped through
-// Config without touching this file.
+// modem.Modulator, track.PhaseTracker, probe.Probe), so any of them can be
+// swapped through Config or the TX/RX fields without touching this file.
 package phy
 
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/charlysotelo/goradio/detect"
+	"github.com/charlysotelo/goradio/dsp"
 	"github.com/charlysotelo/goradio/frame"
 	"github.com/charlysotelo/goradio/modem"
 	"github.com/charlysotelo/goradio/probe"
+	"github.com/charlysotelo/goradio/track"
 )
 
 // Config is everything both ends must agree on.
@@ -31,14 +36,24 @@ type Config struct {
 	// NewScrambler builds the scrambler for one packet from its sequence
 	// number, so consecutive packets get different whitening.
 	NewScrambler func(seq byte) frame.Scrambler
+
+	// SPS is samples per symbol. 1 disables pulse shaping (step 2 style).
+	SPS int
+	// RollOff (β) and Span (in symbols) define the root-raised-cosine pulse.
+	RollOff float64
+	Span    int
 }
 
-// DefaultConfig is a sensible starting point.
+// DefaultConfig is a sensible starting point: 8 samples per symbol with a
+// β = 0.35 RRC pulse spanning 8 symbols.
 func DefaultConfig() Config {
 	return Config{
 		Schemes:      []string{"bpsk", "qpsk", "qam16"},
 		Preamble:     detect.MSequence63(),
 		NewScrambler: func(seq byte) frame.Scrambler { return frame.LFSR{Seed: seq | 1} },
+		SPS:          8,
+		RollOff:      0.35,
+		Span:         8,
 	}
 }
 
@@ -49,6 +64,16 @@ func (c Config) schemeID(name string) (byte, error) {
 		}
 	}
 	return 0, fmt.Errorf("modulation %q is not in the scheme table %v", name, c.Schemes)
+}
+
+func (c Config) sps() int { return max(c.SPS, 1) }
+
+// pulse returns the RRC filter, or nil at one sample per symbol.
+func (c Config) pulse() *dsp.FIR {
+	if c.sps() == 1 {
+		return nil
+	}
+	return &dsp.FIR{Taps: dsp.RRC(c.RollOff, c.SPS, c.Span)}
 }
 
 // header is always BPSK so it can be read before the payload's scheme is known.
@@ -77,9 +102,16 @@ func (t *TX) Burst(payload []byte, scheme string, seq byte) ([]complex128, error
 	pb := frame.PayloadBits(payload, t.NewScrambler(seq))
 	pb = pad(pb, m.BitsPerSymbol())
 
-	burst := append([]complex128(nil), t.Preamble...)
-	burst = append(burst, header.Modulate(frame.EncodeHeader(frame.Header{Length: len(payload), Scheme: id, Seq: seq}))...)
-	burst = append(burst, m.Modulate(pb)...)
+	syms := append([]complex128(nil), t.Preamble...)
+	syms = append(syms, header.Modulate(frame.EncodeHeader(frame.Header{Length: len(payload), Scheme: id, Seq: seq}))...)
+	syms = append(syms, m.Modulate(pb)...)
+
+	burst := syms
+	if f := t.pulse(); f != nil {
+		// Upsampling leaves sps−1 zeros between symbols; the RRC filter
+		// fills them in with a smooth, band-limited waveform.
+		burst = f.Filter(dsp.Upsample(syms, t.SPS))
+	}
 	if t.Probe != nil {
 		t.Probe.Observe("tx", burst)
 	}
@@ -98,8 +130,9 @@ func pad(b []byte, k int) []byte {
 type Packet struct {
 	frame.Header
 	Data   []byte
-	Start  int     // sample index of the preamble
+	Start  int     // sample index of the preamble (after the matched filter)
 	Metric float64 // detector confidence
+	CFO    float64 // estimated frequency offset, cycles per symbol
 	Err    error   // nil, or why the packet was dropped
 }
 
@@ -109,8 +142,16 @@ var ErrTruncated = errors.New("burst truncated")
 // RX decodes packets from a sample stream.
 type RX struct {
 	Config
-	Detector detect.Detector // defaults to a correlator on Config.Preamble
-	Probe    probe.Probe     // optional; sees "rx" and "rx-eq" samples
+	// Detector defaults to a segmented correlator on Config.Preamble.
+	Detector detect.Detector
+	// NewTracker builds a phase tracker for each packet; defaults to a
+	// decision-directed PLL. Return track.None{} to disable tracking.
+	NewTracker func() track.PhaseTracker
+	// Probe optionally sees "rx" (raw input), "mf-eq" (the packet's matched
+	// filter waveform with gain and frequency offset removed, which is what
+	// an eye diagram should be drawn from) and "rx-eq" (payload symbols after
+	// all corrections).
+	Probe probe.Probe
 }
 
 // Receive finds and decodes every packet in samples. Packets whose header or
@@ -118,18 +159,32 @@ type RX struct {
 // failures by kind.
 func (r *RX) Receive(samples []complex128) []Packet {
 	if r.Detector == nil {
-		r.Detector = detect.NewCorrelator(r.Preamble)
+		c := detect.NewCorrelator(r.Preamble)
+		c.SPS = r.sps()
+		r.Detector = c
+	}
+	if r.NewTracker == nil {
+		r.NewTracker = func() track.PhaseTracker { return track.NewDDPLL() }
 	}
 	if r.Probe != nil {
 		r.Probe.Observe("rx", samples)
 	}
+
+	// Matched filter: the same RRC as the transmitter. It rejects noise
+	// outside the signal's band and completes the raised-cosine pulse, so
+	// sampling once per symbol at the right instant has no ISI.
+	mf := samples
+	if f := r.pulse(); f != nil {
+		mf = f.Filter(samples)
+	}
+
 	var out []Packet
 	busyUntil := 0 // ignore detections inside a packet we already decoded
-	for _, d := range r.Detector.Detect(samples) {
+	for _, d := range r.Detector.Detect(mf) {
 		if d.Index < busyUntil {
 			continue
 		}
-		p, end := r.decodeAt(samples, d)
+		p, end := r.decodeAt(mf, d)
 		out = append(out, p)
 		if p.Err == nil {
 			busyUntil = end
@@ -140,52 +195,72 @@ func (r *RX) Receive(samples []complex128) []Packet {
 
 // decodeAt decodes one packet whose preamble starts at d.Index and returns
 // it along with the sample index just past its end.
+//
+// The correlator picked d.Index as the sample with the strongest match, so
+// symbols are read every sps samples from there, refined to a fraction of a
+// sample by interpolation: that is the timing recovery. It assumes both ends'
+// sample clocks run at the same rate; tracking clock drift over long packets
+// would need a timing loop such as Gardner or Mueller–Muller.
 func (r *RX) decodeAt(s []complex128, d detect.Detection) (Packet, int) {
-	p := Packet{Start: d.Index, Metric: d.Metric}
-	pos := d.Index + r.Detector.Len()
+	sps := r.sps()
+	p := Packet{Start: d.Index, Metric: d.Metric, CFO: d.CFO * float64(sps) / (2 * math.Pi)}
+	pos := d.Start() + float64(r.Detector.Len()) // first header sample, fractional
+	pt := r.NewTracker()
 
-	// Equalise: divide by the channel gain measured on the preamble, which
-	// undoes its phase rotation and amplitude scaling.
-	eq := func(from, n int) []complex128 {
+	// symbols reads n symbols starting at position from, interpolating
+	// between samples for the fractional timing, undoing the channel gain and
+	// frequency offset measured on the preamble, and then letting the phase
+	// tracker remove what is left.
+	symbols := func(from float64, n int, m modem.Modulator) []complex128 {
 		out := make([]complex128, n)
 		for i := range out {
-			out[i] = s[from+i] / d.Gain
+			at := from + float64(i*sps)
+			out[i] = pt.Process(d.Correct(detect.Interp(s, at), at), m)
 		}
 		return out
 	}
+	fits := func(from float64, n int) bool { return int(from)+(n-1)*sps+1 < len(s) }
 
-	if pos+frame.HeaderBits > len(s) {
+	if !fits(pos, frame.HeaderBits) {
 		p.Err = ErrTruncated
 		return p, len(s)
 	}
-	h, err := frame.DecodeHeader(header.Demodulate(eq(pos, frame.HeaderBits)))
+	h, err := frame.DecodeHeader(header.Demodulate(symbols(pos, frame.HeaderBits, header)))
 	if err != nil {
 		p.Err = err
-		return p, pos
+		return p, int(pos)
 	}
 	p.Header = h
-	pos += frame.HeaderBits
+	pos += float64(frame.HeaderBits * sps)
 
 	if int(h.Scheme) >= len(r.Schemes) {
 		p.Err = fmt.Errorf("unknown scheme ID %d", h.Scheme)
-		return p, pos
+		return p, int(pos)
 	}
 	m, err := modem.New(r.Schemes[h.Scheme])
 	if err != nil {
 		p.Err = err
-		return p, pos
+		return p, int(pos)
 	}
 	nbits := frame.PayloadBitLen(h.Length)
 	nsym := (nbits + m.BitsPerSymbol() - 1) / m.BitsPerSymbol()
-	if pos+nsym > len(s) {
+	if !fits(pos, nsym) {
 		p.Err = ErrTruncated
 		return p, len(s)
 	}
-	syms := eq(pos, nsym)
+	syms := symbols(pos, nsym, m)
 	if r.Probe != nil {
 		r.Probe.Observe("rx-eq", syms)
+		// The corrected waveform, starting on a symbol instant so the eye
+		// diagram lines up.
+		wave := make([]complex128, nsym*sps)
+		for i := range wave {
+			at := pos + float64(i)
+			wave[i] = d.Correct(detect.Interp(s, at), at)
+		}
+		r.Probe.Observe("mf-eq", wave)
 	}
 	b := m.Demodulate(syms)[:nbits] // drop the padding
 	p.Data, p.Err = frame.ParsePayload(b, r.NewScrambler(h.Seq))
-	return p, pos + nsym
+	return p, int(pos) + nsym*sps
 }

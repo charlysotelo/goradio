@@ -33,3 +33,16 @@ func TestChainOrderAndIdeal(t *testing.T) {
 		t.Fatal("chain output aliases its input")
 	}
 }
+
+func TestDelayIntegerAndFraction(t *testing.T) {
+	in := make([]complex128, 64)
+	in[10] = 1
+	out := Delay{Samples: 5}.Apply(in)
+	if math.Abs(real(out[15])-1) > 1e-9 {
+		t.Fatalf("integer delay: out[15] = %v", out[15])
+	}
+	out = Delay{Samples: 5.5}.Apply(in)
+	if math.Abs(real(out[15])-real(out[16])) > 1e-9 || real(out[15]) < 0.5 {
+		t.Fatalf("half-sample delay should split the impulse evenly: %v %v", out[15], out[16])
+	}
+}
