@@ -29,7 +29,7 @@ Each step ends in a program that runs on its own.
 | 2 ✅ | Framing: preamble, header, CRC, scrambler; packet detection and phase correction | `cmd/linksim` |
 | 3 ✅ | RRC pulse shaping, timing/frequency offset, fading, receiver sync | `cmd/linksim` |
 | 3b | Multipath channel, then OFDM (IFFT/FFT, cyclic prefix, per-subcarrier EQ) | `cmd/linksim` |
-| 4 | TAP interfaces bridged through the channel, Prometheus metrics + Grafana (docker compose) | `cmd/tapmodem` |
+| 4 ✅ | TAP interfaces bridged through the channel, Prometheus metrics + Grafana (docker compose) | `cmd/tapmodem` |
 
 ## Layout
 
@@ -47,12 +47,16 @@ detect/    Detector interface; segmented m-sequence correlator (finds packets; e
            timing, gain and frequency offset)
 track/     PhaseTracker interface; decision-directed PLL
 phy/       TX/RX: payload bytes ↔ IQ bursts, wiring frame + modem + detect
+link/      one direction of a simulated link: packets in, survivors out; counters, metrics
+tap/       Linux TAP devices
 cmd/bersim BER-vs-Eb/N0 sweep
 cmd/scope  live step 1 link in the browser
 cmd/linksim packet error rate sweep, or live scope with -scope
+cmd/tapmodem bridges two network interfaces through the link
+deploy/    Prometheus and Grafana for tapmodem (docker compose)
 ```
 
-Coming later: `ofdm/` and `tap/`.
+Coming later: `ofdm/`.
 
 ## Step 1: try it
 
@@ -210,6 +214,69 @@ With fading, PER falls only 10× per 10 dB of extra SNR (0.45 at 10 dB, 0.008
 at 30 dB, with `-packets 1000 -seed 1`), instead of off a cliff. That slope is the signature of a Rayleigh
 channel.
 
+## Step 4: real traffic
+
+`tapmodem` creates two network interfaces and connects them with the simulated
+radio. The kernel, and every program on it, believes they are joined by an
+Ethernet cable. Linux only, and it needs root:
+
+```sh
+go build ./cmd/tapmodem
+sudo ./tapmodem                                    # leave running
+sudo ip netns exec goradio-a ping 10.77.0.2        # in another terminal
+```
+
+```
+ namespace goradio-a                                    namespace goradio-b
+┌───────────────────┐   modulate → channel → decode    ┌───────────────────┐
+│ ping → TAP        │ ───────────────────────────────▶ │ TAP → kernel      │
+│ 10.77.0.1         │ ◀─────────────────────────────── │ 10.77.0.2         │
+└───────────────────┘   decode ← channel ← modulate    └───────────────────┘
+```
+
+Open http://localhost:8080 while it runs to watch the signal, and move the
+Eb/N0 slider to see pings start to disappear. `ip netns exec` runs any program
+on one end, so you can also try `iperf3`, `ssh` or a web server. Ctrl-C removes
+everything again.
+
+![tapmodem scope](docs/tapmodem.png)
+
+Things to notice:
+
+- **Each end needs its own network namespace.** With both addresses on one
+  machine, Linux sees that it owns the destination and delivers the packet
+  internally, so the ping succeeds without ever touching the radio.
+- **Big packets die first.** One wrong bit spoils the whole packet, so more
+  bits means more risk. QPSK, 100 pings each, lost there or on the way back:
+
+  | Eb/N0 | 56-byte ping | 1400-byte ping |
+  |---|---|---|
+  | 8 dB | 41% lost | 99% lost |
+  | 10 dB | 2% lost | 11% lost |
+  | 14 dB | 0% | 0% |
+
+- **There is a cliff.** At 6 dB, only 4 dB below a usable link, all 200 pings
+  were lost.
+- **TCP hides the losses, but pays for them.** The link itself never
+  retransmits. TCP does, and takes every loss as a sign of congestion.
+- **The CPU is the speed limit.** On a 2.1 GHz Xeon, `iperf3` measured about
+  0.26 Mbit/s with QPSK and 0.65 Mbit/s with 16-QAM at 18 dB. 16-QAM is faster
+  because it needs half as many samples for the same data.
+
+Two simplifications: the directions are independent channels, so the ends never
+collide, and the receiver only runs around each burst instead of listening to
+noise all day.
+
+For history and graphs, `tapmodem` serves Prometheus metrics at `/metrics`, and
+this starts Prometheus and a Grafana dashboard at http://localhost:3000:
+
+```sh
+docker compose -f deploy/compose.yaml up
+```
+
+`go test -exec sudo ./cmd/tapmodem` runs the ping end to end; without root that
+test is skipped.
+
 ## Extending it
 
 The code is built around small interfaces so new pieces plug in without
@@ -243,6 +310,9 @@ a knob, and `AddStat` to show a live number.
 
 **A different preamble detector** (say Schmidl–Cox): implement
 `detect.Detector` and set `phy.RX.Detector`.
+
+**Something other than Ethernet over the link**: `link.Link.Pump` moves packets
+from any `io.Reader` to any `io.Writer` that handle one packet per call.
 
 **A different phase tracker** (say a Costas loop, or pilot symbols):
 implement `track.PhaseTracker` and set `phy.RX.NewTracker`.
